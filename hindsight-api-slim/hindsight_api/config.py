@@ -921,6 +921,10 @@ ENV_LLM_CHATGPT_HOME = "HINDSIGHT_API_LLM_CHATGPT_HOME"
 # claude-code provider: a settings file (e.g. an apiKeyHelper) the spawned CLI
 # loads despite its isolation (issue #6500). Server-level only.
 ENV_LLM_CLAUDE_CODE_SETTINGS = "HINDSIGHT_API_LLM_CLAUDE_CODE_SETTINGS"
+# claude-code provider: how many `claude` CLI subprocesses may run at once. Every call
+# (and every retry of one) starts a whole CLI, so without a cap N queued tasks mean N
+# agent runtimes on the machine at once.
+ENV_LLM_CLAUDE_CODE_MAX_PROCESSES = "HINDSIGHT_API_LLM_CLAUDE_CODE_MAX_PROCESSES"
 
 # xai-oauth provider. The token store is written by the `login` entrypoint and read on
 # every call; the rest exist so a deployment can point at a different OAuth app.
@@ -1458,6 +1462,11 @@ DEFAULT_LLM_CHATGPT_HOME = None
 
 # claude-code settings file (None = the CLI loads no settings file)
 DEFAULT_LLM_CLAUDE_CODE_SETTINGS = None
+
+# claude-code concurrent CLI subprocesses: one is already an agent runtime, and every
+# call spawns one, so the default is a single process. Raise only for a machine that can
+# absorb several at once.
+DEFAULT_LLM_CLAUDE_CODE_MAX_PROCESSES = 1
 
 # Vertex AI defaults
 DEFAULT_LLM_VERTEXAI_PROJECT_ID = None  # Required for Vertex AI
@@ -3815,6 +3824,10 @@ class HindsightConfig:
     # only: an apiKeyHelper in it runs a command, so a bank must not point at one.
     llm_claude_code_settings: str | None
 
+    # How many claude-code CLI subprocesses may run at once, process-wide. Server-level
+    # only: it bounds machine resources, not a bank's behaviour.
+    llm_claude_code_max_processes: int
+
     # Vertex AI configuration
     llm_vertexai_project_id: str | None
     llm_vertexai_region: str
@@ -4648,6 +4661,8 @@ class HindsightConfig:
         "llm_chatgpt_home",
         # claude-code: a settings file whose apiKeyHelper mints the auth key.
         "llm_claude_code_settings",
+        # claude-code: how many CLI subprocesses may run at once (machine resource bound).
+        "llm_claude_code_max_processes",
     }
 
     # CONFIGURABLE_FIELDS: Safe behavioral settings that can be customized per-tenant/bank
@@ -5275,6 +5290,11 @@ class HindsightConfig:
             llm_chatgpt_home=os.getenv(ENV_LLM_CHATGPT_HOME, "").strip() or DEFAULT_LLM_CHATGPT_HOME,
             llm_claude_code_settings=os.getenv(ENV_LLM_CLAUDE_CODE_SETTINGS, "").strip()
             or DEFAULT_LLM_CLAUDE_CODE_SETTINGS,
+            llm_claude_code_max_processes=max(
+                1,
+                _env_int_or(ENV_LLM_CLAUDE_CODE_MAX_PROCESSES, DEFAULT_LLM_CLAUDE_CODE_MAX_PROCESSES)
+                or DEFAULT_LLM_CLAUDE_CODE_MAX_PROCESSES,
+            ),
             # Vertex AI
             llm_vertexai_project_id=os.getenv(ENV_LLM_VERTEXAI_PROJECT_ID) or DEFAULT_LLM_VERTEXAI_PROJECT_ID,
             llm_vertexai_region=os.getenv(ENV_LLM_VERTEXAI_REGION, DEFAULT_LLM_VERTEXAI_REGION),

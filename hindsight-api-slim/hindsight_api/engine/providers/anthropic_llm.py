@@ -13,12 +13,14 @@ import logging
 import re
 import time
 from contextlib import AbstractAsyncContextManager, nullcontext
+from datetime import UTC, datetime, timedelta
 from typing import Any, Callable, cast
 
 from hindsight_api.engine.cache_affinity import apply_opencode_session
 from hindsight_api.engine.llm_interface import (
     LLMInterface,
     ProviderContentPolicyError,
+    ProviderRateLimitResetError,
     merge_extra_body,
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
@@ -26,6 +28,7 @@ from hindsight_api.engine.llm_transport import build_sdk_timeout, describe_llm_e
 from hindsight_api.engine.llm_wrapper import validate_reply
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
 from hindsight_api.engine.providers.openai_compatible_llm import _strip_code_fences, record_retried_attempt
+from hindsight_api.engine.rate_limit_reset import reset_at_from_headers, reset_at_from_text
 from hindsight_api.engine.remote_retry import jittered_backoff
 from hindsight_api.engine.response_models import (
     BatchRequest,
@@ -46,6 +49,24 @@ logger = logging.getLogger(__name__)
 
 
 _REFUSAL_STOP_REASONS = ("refusal", "content_filter")
+
+#: A reset closer than this is worth sleeping through; anything further out is not, so
+#: the operation is deferred to it instead of spending the retry budget on attempts that
+#: cannot succeed yet.
+_RATE_LIMIT_DEFER_MIN = timedelta(seconds=60)
+
+#: Longest a reset may park one operation. A bogus or very distant reset then costs one
+#: wake-up per this interval rather than stranding the task for days.
+_RATE_LIMIT_DEFER_MAX = timedelta(hours=6)
+
+
+def _reset_at_for(error: Exception, now: datetime) -> datetime | None:
+    """When a 429 says quota reopens — headers first, then the message text — or None."""
+    response = getattr(error, "response", None)
+    reset_at = reset_at_from_headers(getattr(response, "headers", None), now)
+    if reset_at is None:
+        reset_at = reset_at_from_text(str(error), now)
+    return reset_at
 
 
 def _rejects_output_format(error: Exception) -> bool:
@@ -552,6 +573,23 @@ class AnthropicLLM(LLMInterface):
 
                 # Diagnostic dump (opt-in) of the exact request behind any 4xx.
                 dump_request_on_4xx(scope=scope, provider=self.provider, model=self.model, err=e, request=call_params)
+
+                # A 429 that names when quota reopens cannot be fixed by replaying the
+                # request. Defer the operation to that instant instead of spending the
+                # retry budget on it: the engine turns the exception into
+                # DeferOperation(exec_date=...), the same way a subscription limit is
+                # already handled for the claude-code provider. Without this, a quota
+                # outage retried every call to exhaustion for as long as it lasted.
+                if isinstance(e, RateLimitError) or (isinstance(e, APIStatusError) and e.status_code == 429):
+                    now = datetime.now(UTC)
+                    reset_at = _reset_at_for(e, now)
+                    if reset_at is not None and reset_at - now > _RATE_LIMIT_DEFER_MIN:
+                        defer_until = min(reset_at, now + _RATE_LIMIT_DEFER_MAX)
+                        logger.warning(
+                            f"{self.provider}/{self.model} is rate limited until {defer_until.isoformat()}; "
+                            f"deferring the operation instead of retrying: {describe_llm_error(e)}"
+                        )
+                        raise ProviderRateLimitResetError(retry_at=defer_until, message=describe_llm_error(e)) from e
 
                 last_exception = e
                 if attempt < max_retries:
