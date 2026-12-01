@@ -1570,6 +1570,8 @@
   "llmRequestsView": {
     "metricCalls": "Calls",
     "metricTokens": "Tokens",
+    "metricTime": "Time",
+    "metricFailures": "Failures",
     "tokensInput": "Input",
     "tokensOutput": "Output",
     "tokensThoughts": "Reasoning",
@@ -1640,6 +1642,9 @@
     "memoriesSource": "Source memories ({count}):",
     "summaryCalls": "calls",
     "summaryTokens": "tokens",
+    "summaryTime": "time in calls",
+    "summaryFailures": "failed calls",
+    "timeNote": "Sum of each call's duration. Calls run in parallel, so this can be longer than the elapsed time.",
     "periodLabel": "Period",
     "showLabel": "Show",
     "linesLabel": "Lines",
