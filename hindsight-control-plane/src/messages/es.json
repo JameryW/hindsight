@@ -2818,7 +2818,8 @@
     "observations": "Observaciones",
     "filesMode": "Archivos",
     "constellationMode": "Constelación",
-    "sourcesLegend": "fuentes"
+    "sourcesLegend": "fuentes",
+    "refresh": "Actualizar"
   },
   "wrapped": {
     "brand": "Hindsight Wrapped",
