@@ -172,6 +172,11 @@ ENV_LLM_MODEL = "HINDSIGHT_API_LLM_MODEL"
 ENV_LLM_BASE_URL = "HINDSIGHT_API_LLM_BASE_URL"
 ENV_LLM_MAX_CONCURRENT = "HINDSIGHT_API_LLM_MAX_CONCURRENT"
 ENV_LLM_MAX_RETRIES = "HINDSIGHT_API_LLM_MAX_RETRIES"
+# Circuit breaker over consecutive transient upstream failures for one (provider, model):
+# the failure count that opens it, the opening cooldown, and the cap as it doubles.
+ENV_LLM_CIRCUIT_FAILURES = "HINDSIGHT_API_LLM_CIRCUIT_FAILURES"
+ENV_LLM_CIRCUIT_COOLDOWN_SECONDS = "HINDSIGHT_API_LLM_CIRCUIT_COOLDOWN_SECONDS"
+ENV_LLM_CIRCUIT_MAX_COOLDOWN_SECONDS = "HINDSIGHT_API_LLM_CIRCUIT_MAX_COOLDOWN_SECONDS"
 ENV_LLM_INITIAL_BACKOFF = "HINDSIGHT_API_LLM_INITIAL_BACKOFF"
 ENV_LLM_MAX_BACKOFF = "HINDSIGHT_API_LLM_MAX_BACKOFF"
 ENV_LLM_TIMEOUT = "HINDSIGHT_API_LLM_TIMEOUT"
@@ -1414,8 +1419,21 @@ DEFAULT_LLM_SUPPORTS_STRING_PATTERN = False
 # every other LiteLLM backend handles natively.
 DEFAULT_LLM_STRUCTURED_OUTPUT_IN_PROMPT = False
 
-DEFAULT_LLM_MAX_CONCURRENT = 32
-DEFAULT_LLM_MAX_RETRIES = 3  # Max retry attempts for LLM API calls
+# Eight concurrent LLM calls is already more than a single daemon's retain/consolidation
+# backlog needs, and it keeps a burst from arriving at the upstream as a stampede: the
+# previous 32 let one process hold 32 sockets open against a gateway that rate-limits at
+# a much lower number. Per-operation caps compose with this one, not instead of it.
+DEFAULT_LLM_MAX_CONCURRENT = 8
+# Two retries (three attempts). The retry loop's job is to ride out a blip, not to outlast
+# an outage: a 429 or 5xx that persists is the breaker's and the deferral path's problem,
+# and every extra attempt is another request the upstream already refused.
+DEFAULT_LLM_MAX_RETRIES = 2  # Max retry attempts for LLM API calls
+# Consecutive transient failures (429, 5xx, connection, timeout) that open the breaker
+# for one (provider, model). Five is two more than a single call's retry budget, so a
+# transient blip does not trip it while a real outage does.
+DEFAULT_LLM_CIRCUIT_FAILURES = 5
+DEFAULT_LLM_CIRCUIT_COOLDOWN_SECONDS = 60.0  # first cooling window; doubles on re-trip
+DEFAULT_LLM_CIRCUIT_MAX_COOLDOWN_SECONDS = 900.0  # cap on the doubling
 DEFAULT_LLM_INITIAL_BACKOFF = 1.0  # Initial backoff in seconds for retry exponential backoff
 DEFAULT_LLM_MAX_BACKOFF = 60.0  # Max backoff cap in seconds for retry exponential backoff
 DEFAULT_LLM_TIMEOUT = 120.0  # seconds
@@ -2373,7 +2391,13 @@ DEFAULT_WORKER_POLL_INTERVAL_MS = 500  # Poll database every 500ms
 DEFAULT_WORKER_MAX_RETRIES = 3  # Max retries before marking task failed
 DEFAULT_WORKER_TASK_RETRY_BACKOFF_SECONDS = 60  # Seconds between retries on transient task failure
 DEFAULT_WORKER_HTTP_PORT = 8889  # HTTP port for worker metrics/health
-DEFAULT_WORKER_MAX_SLOTS = 10  # Total concurrent tasks per worker
+# Total concurrent tasks per worker. Each slot is a task that may hold an LLM call, so
+# this multiplies with the LLM cap: 10 slots against a saturated or rate-limited upstream
+# meant ten tasks each paying a full retry budget. Six (two reserved for consolidation,
+# four shared) keeps a backlog moving while the blast radius of one bad upstream stays
+# small; raise it only together with the LLM cap. Below six, an operator who reserves
+# slots for retain/knowledge ingest hits the reservation-sum validation instead.
+DEFAULT_WORKER_MAX_SLOTS = 6
 # How long shutdown waits for in-flight tasks before cancelling them and handing their
 # rows back to 'pending'. Counted from SIGTERM. Drain + ~5s cancel + ~2s release must fit
 # the platform's grace period; 20s fits Kubernetes' default 30s (#6021).
@@ -3708,6 +3732,12 @@ class HindsightConfig:
     llm_base_url: str | None
     llm_max_concurrent: int
     llm_max_retries: int
+
+    # Circuit breaker over consecutive transient upstream failures, per (provider, model).
+    # Server-level only: it describes this deployment's upstream health, not a bank's.
+    llm_circuit_failures: int
+    llm_circuit_cooldown_seconds: float
+    llm_circuit_max_cooldown_seconds: float
     llm_initial_backoff: float
     llm_max_backoff: float
     llm_timeout: float
@@ -4641,6 +4671,10 @@ class HindsightConfig:
         "llm_claude_code_settings",
         # claude-code: how many CLI subprocesses may run at once (machine resource bound).
         "llm_claude_code_max_processes",
+        # Circuit breaker: upstream health for this deployment, not a bank's behaviour.
+        "llm_circuit_failures",
+        "llm_circuit_cooldown_seconds",
+        "llm_circuit_max_cooldown_seconds",
     }
 
     # CONFIGURABLE_FIELDS: Safe behavioral settings that can be customized per-tenant/bank
@@ -5197,6 +5231,17 @@ class HindsightConfig:
             llm_base_url=os.getenv(ENV_LLM_BASE_URL) or None,
             llm_max_concurrent=int(os.getenv(ENV_LLM_MAX_CONCURRENT, str(DEFAULT_LLM_MAX_CONCURRENT))),
             llm_max_retries=int(os.getenv(ENV_LLM_MAX_RETRIES, str(DEFAULT_LLM_MAX_RETRIES))),
+            llm_circuit_failures=max(
+                1, _env_int_or(ENV_LLM_CIRCUIT_FAILURES, DEFAULT_LLM_CIRCUIT_FAILURES) or DEFAULT_LLM_CIRCUIT_FAILURES
+            ),
+            llm_circuit_cooldown_seconds=max(
+                0.0,
+                float(os.getenv(ENV_LLM_CIRCUIT_COOLDOWN_SECONDS, str(DEFAULT_LLM_CIRCUIT_COOLDOWN_SECONDS))),
+            ),
+            llm_circuit_max_cooldown_seconds=max(
+                0.0,
+                float(os.getenv(ENV_LLM_CIRCUIT_MAX_COOLDOWN_SECONDS, str(DEFAULT_LLM_CIRCUIT_MAX_COOLDOWN_SECONDS))),
+            ),
             llm_initial_backoff=float(os.getenv(ENV_LLM_INITIAL_BACKOFF, str(DEFAULT_LLM_INITIAL_BACKOFF))),
             llm_max_backoff=float(os.getenv(ENV_LLM_MAX_BACKOFF, str(DEFAULT_LLM_MAX_BACKOFF))),
             llm_timeout=float(os.getenv(ENV_LLM_TIMEOUT, str(DEFAULT_LLM_TIMEOUT))),
