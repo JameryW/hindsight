@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
 from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
@@ -21,6 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ValidationError
 
+from hindsight_api._cross_loop import CrossLoopSemaphore
 from hindsight_api.engine.llm_interface import (
     LLMInterface,
     ProviderContentPolicyError,
@@ -29,6 +31,7 @@ from hindsight_api.engine.llm_interface import (
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
 from hindsight_api.engine.llm_wrapper import parse_llm_json, validate_reply
 from hindsight_api.engine.providers.openai_compatible_llm import _strip_code_fences, record_retried_attempt
+from hindsight_api.engine.rate_limit_reset import reset_at_from_text
 from hindsight_api.engine.response_models import TokenUsage
 from hindsight_api.engine.structured_output import provider_json_schema
 from hindsight_api.metrics import get_metrics_collector
@@ -210,10 +213,37 @@ def _result_error(message: Any) -> Exception:
     text = _result_error_detail(message)
     if _POLICY_REFUSAL_MARKER in text.lower():
         return ProviderContentPolicyError(text)
-    retry_at = _limit_reset_at(text, datetime.now(UTC))
+    now = datetime.now(UTC)
+    # Two spellings of the same limit: the CLI prints a wall clock ("resets 12:20am
+    # (UTC)"), while a gateway behind it answers "usage limit reached ... resets in 4h
+    # 39m". The duration form used to miss both regexes and every attempt looked
+    # retryable, so a quota outage replayed calls for its whole length.
+    retry_at = _limit_reset_at(text, now) or reset_at_from_text(text, now)
     if retry_at is not None:
         return ProviderRateLimitResetError(retry_at=retry_at, message=text)
     return RuntimeError(text)
+
+
+#: One call — and one retry of it — runs a whole ``claude`` CLI process. Queued tasks
+#: must not each start their own, so every subprocess passes this process-wide cap.
+_CLI_PROCESS_LIMIT_ENV = "HINDSIGHT_API_LLM_CLAUDE_CODE_MAX_PROCESSES"
+_cli_semaphore_instance: CrossLoopSemaphore | None = None
+_cli_semaphore_lock = threading.Lock()
+
+
+def _cli_semaphore() -> CrossLoopSemaphore:
+    """The process-wide cap on concurrently running ``claude`` subprocesses.
+
+    Built lazily so the limit is read once the process has resolved its config, and
+    clamped to at least one: 0 would deadlock every call instead of disabling the provider.
+    """
+    global _cli_semaphore_instance
+    with _cli_semaphore_lock:
+        if _cli_semaphore_instance is None:
+            from ...config import get_config
+
+            _cli_semaphore_instance = CrossLoopSemaphore(max(1, get_config().llm_claude_code_max_processes))
+        return _cli_semaphore_instance
 
 
 class ClaudeCodeLLM(LLMInterface):
@@ -289,7 +319,9 @@ class ClaudeCodeLLM(LLMInterface):
                 "Claude Code provider runs automated model calls on your Claude subscription, which may "
                 "conflict with Anthropic's terms. Read the notice before using it beyond personal local "
                 "development, and prefer the 'anthropic' provider with an API key for servers: "
-                "https://hindsight.ai/oss/developer/models#claude-code-setup-claude-promax"
+                "https://hindsight.ai/oss/developer/models#claude-code-setup-claude-promax. "
+                f"Each call runs one `claude` subprocess; at most {get_config().llm_claude_code_max_processes} "
+                f"run at once ({_CLI_PROCESS_LIMIT_ENV})."
             )
         except Exception as e:
             raise RuntimeError(
@@ -471,19 +503,22 @@ class ClaudeCodeLLM(LLMInterface):
 
                 async with attempt_context() if attempt_context is not None else nullcontext():
                     set_stage(f"llm.claude_code.{scope}.attempt={attempt + 1}/{max_retries + 1}")
-                    async for message in query(prompt=user_content, options=options):
-                        if isinstance(message, AssistantMessage):
-                            for block in message.content:
-                                if isinstance(block, TextBlock):
-                                    full_text += block.text
-                        elif isinstance(message, ResultMessage):
-                            if message.is_error:
-                                # Surface the CLI's actual error text (e.g. quota
-                                # exhaustion) instead of the SDK's subtype-based
-                                # fallback exception (issue #2702).
-                                raise _result_error(message)
-                            # The run's total usage, as the CLI billed it.
-                            sdk_usage = message.usage
+                    # One subprocess per attempt: hold the process-wide CLI cap for the
+                    # whole run so queued tasks wait here instead of each starting one.
+                    async with _cli_semaphore():
+                        async for message in query(prompt=user_content, options=options):
+                            if isinstance(message, AssistantMessage):
+                                for block in message.content:
+                                    if isinstance(block, TextBlock):
+                                        full_text += block.text
+                            elif isinstance(message, ResultMessage):
+                                if message.is_error:
+                                    # Surface the CLI's actual error text (e.g. quota
+                                    # exhaustion) instead of the SDK's subtype-based
+                                    # fallback exception (issue #2702).
+                                    raise _result_error(message)
+                                # The run's total usage, as the CLI billed it.
+                                sdk_usage = message.usage
 
                 # Stashed before parsing so a later parse/validate failure traces
                 # the same counts the success path does (#2387).
