@@ -38,6 +38,7 @@ from ..provider_auth import is_custom_llm_provider
 # Re-exported: this module is where callers have always imported it from.
 from ..provider_auth import requires_api_key as requires_api_key
 from .cache_affinity import parse_cache_affinity
+from .llm_circuit import LLMCircuitBreaker
 from .llm_interface import (
     LLM_TOOL_CHOICE_AUTO,
     LLM_TOOL_CHOICE_REQUIRED,
@@ -51,6 +52,7 @@ from .llm_interface import (
     OutputTooLongError as OutputTooLongError,
 )
 from .llm_transport import configure_http_logging
+from .remote_retry import is_transient_remote_error
 
 if TYPE_CHECKING:
     from .multi_llm import MultiLLMProvider
@@ -109,6 +111,16 @@ def _build_per_op_semaphores() -> dict[str, CrossLoopSemaphore]:
 
 
 _per_op_llm_semaphores: dict[str, CrossLoopSemaphore] = _build_per_op_semaphores()
+
+# Breaker over consecutive transient upstream failures, one per (provider, model). Open
+# means "this upstream is known to be failing right now": the call raises the engine's
+# defer signal instead of adding another request to the pile it cannot serve (#quota).
+_circuit_config = _get_raw_config()
+_circuit_breaker = LLMCircuitBreaker(
+    failure_threshold=_circuit_config.llm_circuit_failures,
+    cooldown_seconds=_circuit_config.llm_circuit_cooldown_seconds,
+    max_cooldown_seconds=_circuit_config.llm_circuit_max_cooldown_seconds,
+)
 
 # Operation labels (and call scopes) of the automatic mental-model refresh: the reflect
 # pass itself, its dry run, and the structured delta/retraction ops that follow it.
@@ -1526,6 +1538,10 @@ class LLMProvider:
         # currently inside; the stage_age field then reveals long JSON-schema
         # retry loops (e.g. a small model that can't satisfy strict_schema).
         # No-op outside a worker context.
+        # An open breaker means the upstream is known to be failing right now: raise the
+        # engine's defer signal instead of adding one more call to the pile it cannot serve.
+        _circuit_breaker.check(self.provider, self.model)
+
         from ..worker.stage import set_stage
 
         structured = "+structured" if response_format is not None else ""
@@ -1627,12 +1643,15 @@ class LLMProvider:
                         **cache_kwarg,
                         **attempt_kwarg,
                     )
+                    _circuit_breaker.record_success(self.provider, self.model)
                 except BaseException as e:
                     # The provider call may have succeeded (and incurred token
                     # cost) before local parsing/validation raised; attach the
                     # provider-reported usage to the error trace when available.
                     # BaseException so a cancelled call (client gone mid-reflect)
                     # still leaves a span; it is re-raised unchanged (#6624).
+                    if is_transient_remote_error(e):
+                        _circuit_breaker.record_failure(self.provider, self.model)
                     usage = current_response_usage()
                     get_span_recorder().record_llm_call(
                         provider=self.provider,
@@ -1844,6 +1863,10 @@ class LLMProvider:
         Returns:
             LLMToolCallResult with content and/or tool_calls.
         """
+        # An open breaker means the upstream is known to be failing right now: raise the
+        # engine's defer signal instead of adding one more call to the pile it cannot serve.
+        _circuit_breaker.check(self.provider, self.model)
+
         from ..worker.stage import set_stage
 
         # `.queued` until the permits are held — see the structured path above.
@@ -1911,12 +1934,15 @@ class LLMProvider:
                         tool_choice=tool_choice,
                         **attempt_kwarg,
                     )
+                    _circuit_breaker.record_success(self.provider, self.model)
                 except BaseException as e:
                     # The provider call may have succeeded (and incurred token
                     # cost) before local parsing/validation raised; attach the
                     # provider-reported usage to the error trace when available.
                     # BaseException so a cancelled call (client gone mid-reflect)
                     # still leaves a span; it is re-raised unchanged (#6624).
+                    if is_transient_remote_error(e):
+                        _circuit_breaker.record_failure(self.provider, self.model)
                     usage = current_response_usage()
                     get_span_recorder().record_llm_call(
                         provider=self.provider,
